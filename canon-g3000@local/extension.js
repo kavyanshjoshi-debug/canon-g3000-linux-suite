@@ -278,7 +278,10 @@ class CanonIndicator extends PanelMenu.Button {
         queueHeader.add_child(this._queueTitle);
         queueHeader.add_child(cancelBtn);
         this._queueList = new St.BoxLayout({orientation: Clutter.Orientation.VERTICAL});
+        this._queueProgress = new St.Label({text: '', style_class: 'canon-history-label', visible: false});
+        this._queueProgress.clutter_text.set_ellipsize(3);
         this._queueCard.add_child(queueHeader);
+        this._queueCard.add_child(this._queueProgress);
         this._queueCard.add_child(this._queueList);
         container.add_child(this._queueCard);
 
@@ -888,6 +891,29 @@ class CanonIndicator extends PanelMenu.Button {
         }
     }
 
+    _fetchCupsProgressAsync(queue) {
+        return new Promise((resolve) => {
+            try {
+                const proc = Gio.Subprocess.new(
+                    ['lpstat', '-p', queue],
+                    Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE
+                );
+                proc.communicate_utf8_async(null, this._cancellable, (p, res) => {
+                    try {
+                        const [, stdout] = p.communicate_utf8_finish(res);
+                        const lines = (stdout || '').split('\n').map(l => l.trim()).filter(Boolean);
+                        const msg = lines.length >= 2 ? lines[1] : '';
+                        resolve(msg && msg !== 'Ready to print.' ? msg : '');
+                    } catch (_e) {
+                        resolve('');
+                    }
+                });
+            } catch (_e) {
+                resolve('');
+            }
+        });
+    }
+
     _fetchCupsJobsAsync(queue) {
         return new Promise((resolve) => {
             try {
@@ -936,6 +962,7 @@ class CanonIndicator extends PanelMenu.Button {
         this._subtitleLabel.text = `${host}  •  Queue: ${queue}`;
 
         const jobsPromise = this._fetchCupsJobsAsync(queue);
+        const progressPromise = this._fetchCupsProgressAsync(queue);
         const historyPromise = this.menu.isOpen ? this._fetchHistoryAsync(queue) : Promise.resolve(null);
         let status;
         try {
@@ -970,7 +997,7 @@ class CanonIndicator extends PanelMenu.Button {
                 label = 'Warming up…';
             }
 
-            const jobs = await jobsPromise;
+            const [jobs, cupsProgress] = await Promise.all([jobsPromise, progressPromise]);
             status = {
                 online: true,
                 host,
@@ -986,9 +1013,10 @@ class CanonIndicator extends PanelMenu.Button {
                 link: vars.g_link_quality !== undefined ? Number(vars.g_link_quality) : NaN,
                 inkEmpty: vars.g_ink_empty !== undefined && vars.g_ink_empty !== '' && vars.g_ink_empty !== '0',
                 jobs,
+                cupsProgress,
             };
         } catch (_e) {
-            const jobs = await jobsPromise;
+            const [jobs, cupsProgress] = await Promise.all([jobsPromise, progressPromise]);
             status = {
                 online: false,
                 host,
@@ -1004,6 +1032,7 @@ class CanonIndicator extends PanelMenu.Button {
                 link: NaN,
                 inkEmpty: false,
                 jobs,
+                cupsProgress,
             };
         }
 
@@ -1126,6 +1155,8 @@ class CanonIndicator extends PanelMenu.Button {
 
         // Queue card
         this._queueCard.visible = status.jobs.length > 0;
+        this._queueProgress.text = status.cupsProgress || '';
+        this._queueProgress.visible = status.jobs.length > 0 && Boolean(status.cupsProgress);
         this._queueList.destroy_all_children();
         if (status.jobs.length > 0) {
             this._queueTitle.text = `ACTIVE JOBS (${status.jobs.length})`;

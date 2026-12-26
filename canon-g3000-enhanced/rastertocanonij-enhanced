@@ -27,6 +27,12 @@ import time
 from pathlib import Path
 from typing import BinaryIO
 
+try:
+    from PIL import Image, ImageEnhance, ImageFilter
+    _HAS_PIL = True
+except ImportError:
+    _HAS_PIL = False
+
 DUPLEX_SPOOL_DIR = Path(os.environ.get("CANON_DUPLEX_SPOOL", "/var/tmp/canon-g3000-duplex"))
 
 RASTER_SYNC_BE = {b"RaS2", b"RaS3"}
@@ -267,6 +273,23 @@ def apply_grayscale_or_saturation(buf: bytearray, width: int, height: int, bpl: 
 
     row_bytes = width * 3
     sat = max(0.0, min(2.0, saturation))
+
+    if _HAS_PIL and bpl == row_bytes:
+        img = Image.frombuffer("RGB", (width, height), buf, "raw", "RGB", 0, 1)
+        if need_gray:
+            g = img.convert("L")
+            if gray_mode == "HighContrastBW":
+                lut = [
+                    (i * 2) // 3 if i < 115 else (255 if i > 210 else i)
+                    for i in range(256)
+                ]
+                g = g.point(lut)
+            out = g.convert("RGB").tobytes()
+        else:
+            out = ImageEnhance.Color(img).enhance(sat).tobytes()
+        buf[:] = out
+        return
+
     for y in range(height):
         start = y * bpl
         end = start + row_bytes
@@ -297,10 +320,17 @@ def apply_grayscale_or_saturation(buf: bytearray, width: int, height: int, bpl: 
 
 
 def apply_sharpen(buf: bytearray, width: int, height: int, bpl: int, level: str) -> bytearray:
-    """Lightweight 4-neighbor unsharp kernel for 8-bit chunky RGB."""
+    """Fast C-accelerated unsharp mask via Pillow (pure-Python fallback if absent)."""
     strength = 0.35 if level == "Light" else (0.7 if level == "Medium" else 0.0)
     if strength <= 0.0 or width < 3 or height < 3:
         return buf
+
+    row_bytes = width * 3
+    if _HAS_PIL and bpl == row_bytes:
+        img = Image.frombuffer("RGB", (width, height), buf, "raw", "RGB", 0, 1)
+        percent = 45 if level == "Light" else 90
+        sharpened = img.filter(ImageFilter.UnsharpMask(radius=1.0, percent=percent, threshold=3))
+        return bytearray(sharpened.tobytes())
 
     src = bytes(buf)
     out = bytearray(src)
@@ -427,12 +457,17 @@ def process_raster_stream(src: BinaryIO, dst: BinaryIO, cfg: dict[str, float | i
                 buf = apply_sharpen(buf, width, height, bpl, str(cfg["sharpen"]))
             dst.write(buf)
 
-        sys.stderr.write(f"DEBUG: Canon G3000 Enhanced processed page {page_num} ({width}x{height})\n")
+        sys.stderr.write(f"INFO: Processing page {page_num}...\n")
+        sys.stderr.write(f"PAGE: {page_num} 1\n")
+        sys.stderr.flush()
 
 
 def rotate_rgb_180(data: bytes, width: int, height: int, bpl: int) -> bytes:
-    """Rotate an 8-bit chunky RGB page 180 degrees."""
+    """Rotate an 8-bit chunky RGB page 180 degrees (Pillow-accelerated)."""
     row_bytes = width * 3
+    if _HAS_PIL and bpl == row_bytes:
+        img = Image.frombuffer("RGB", (width, height), data, "raw", "RGB", 0, 1)
+        return img.transpose(Image.Transpose.ROTATE_180).tobytes()
     out = bytearray(len(data))
     for y in range(height):
         src_start = y * bpl
