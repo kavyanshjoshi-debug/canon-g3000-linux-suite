@@ -70,6 +70,16 @@ export default class CanonG3000Preferences extends ExtensionPreferences {
         });
         uiGroup.add(notifyRow);
 
+        const ownOnlyRow = new Adw.SwitchRow({
+            title: 'Only Notify for My Jobs',
+            subtitle: 'Ignore printing alerts when someone else on Wi-Fi uses the printer',
+            active: settings.get_boolean('notify-own-jobs-only'),
+        });
+        ownOnlyRow.connect('notify::active', () => {
+            settings.set_boolean('notify-own-jobs-only', ownOnlyRow.get_active());
+        });
+        uiGroup.add(ownOnlyRow);
+
         const labelRow = new Adw.SwitchRow({
             title: 'Show Status Label in Top Bar',
             subtitle: 'Display a compact status word next to the panel icon',

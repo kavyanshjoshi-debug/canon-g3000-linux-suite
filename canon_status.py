@@ -246,9 +246,14 @@ def send_notification(title: str, body: str, urgency: str = "normal", icon: str 
         pass
 
 
-def notify_transition(prev: PrinterStatus | None, curr: PrinterStatus) -> None:
+def notify_transition(
+    prev: PrinterStatus | None,
+    curr: PrinterStatus,
+    own_jobs_only: bool = True,
+    is_own_job: bool = False,
+) -> None:
     if prev is None:
-        if curr.state_key in ("error", "warning"):
+        if curr.state_key in ("error", "warning") and (not own_jobs_only or is_own_job):
             body = curr.err_detail or curr.state_label
             if curr.support_code:
                 body = f"Support Code {curr.support_code}: {body}"
@@ -256,10 +261,15 @@ def notify_transition(prev: PrinterStatus | None, curr: PrinterStatus) -> None:
         return
 
     if not prev.online and curr.online:
-        send_notification("Canon G3000 Online", curr.state_label, urgency="low", icon="printer")
+        if not own_jobs_only:
+            send_notification("Canon G3000 Online", curr.state_label, urgency="low", icon="printer")
         return
     if prev.online and not curr.online:
-        send_notification("Canon G3000 Offline", "Cannot reach printer at " + curr.host, urgency="low", icon="printer-error")
+        if not own_jobs_only or is_own_job:
+            send_notification("Canon G3000 Offline", "Cannot reach printer at " + curr.host, urgency="low", icon="printer-error")
+        return
+
+    if own_jobs_only and not is_own_job:
         return
 
     if curr.state_key in ("error", "warning") and (
@@ -295,6 +305,7 @@ def main() -> int:
     parser.add_argument("--interval", type=float, default=3.0, help="Idle poll interval in seconds")
     parser.add_argument("--watch", action="store_true", help="Continuously print status changes")
     parser.add_argument("--notify", action="store_true", help="Send desktop notifications on status changes")
+    parser.add_argument("--all-jobs", action="store_true", help="Notify even when other network devices print")
     parser.add_argument("--json", action="store_true", help="Output JSON instead of plain text")
     parser.add_argument("--refresh-errors", action="store_true", help="Re-fetch error code table from printer")
     args = parser.parse_args()
@@ -310,9 +321,14 @@ def main() -> int:
         return 0 if status.online else 1
 
     prev: PrinterStatus | None = None
+    last_own_job_ts = 0.0
     try:
         while True:
             curr = poll_printer(args.host, args.queue, error_table)
+            now = time.monotonic()
+            if curr.cups_jobs:
+                last_own_job_ts = now
+            is_own_job = bool(curr.cups_jobs) or (last_own_job_ts > 0 and (now - last_own_job_ts) < 90.0)
             if prev is None or curr.signature() != prev.signature():
                 if args.watch or not args.notify:
                     ts = time.strftime("%H:%M:%S")
@@ -323,7 +339,7 @@ def main() -> int:
                     else:
                         print(f"[{ts}] {format_status(curr)}\n", flush=True)
                 if args.notify:
-                    notify_transition(prev, curr)
+                    notify_transition(prev, curr, own_jobs_only=not args.all_jobs, is_own_job=is_own_job)
                 prev = curr
 
             active = curr.state_key in ("printing", "busy", "cleaning", "test_print", "warming") or bool(curr.cups_jobs)

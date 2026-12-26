@@ -123,6 +123,7 @@ class CanonIndicator extends PanelMenu.Button {
         this._prevStatus = null;
         this._notifiedDuplexIds = new Set();
         this._pendingDuplex = null;
+        this._lastOwnJobMs = 0;
         this._lastIvecPollMs = 0;
         this._lastDiscoverMs = 0;
         this._ivecInfo = null;
@@ -1159,14 +1160,27 @@ class CanonIndicator extends PanelMenu.Button {
         if (!this._settings.get_boolean('notifications-enabled') || !prev)
             return;
 
+        const now = Date.now();
+        if (curr.jobs.length > 0 || (this._pendingDuplex && curr.key === 'printing'))
+            this._lastOwnJobMs = now;
+        const isOwnJob = curr.jobs.length > 0 || (now - this._lastOwnJobMs) < 90000;
+        const ownOnly = this._settings.get_boolean('notify-own-jobs-only');
+
         if (!prev.online && curr.online) {
-            Main.notify('Canon G3000 Online', curr.label);
+            if (!ownOnly)
+                Main.notify('Canon G3000 Online', curr.label);
             return;
         }
         if (prev.online && !curr.online) {
-            Main.notify('Canon G3000 Offline', `Cannot reach ${curr.host}`);
+            if (!ownOnly || isOwnJob)
+                Main.notify('Canon G3000 Offline', `Cannot reach ${curr.host}`);
             return;
         }
+
+        // Ignore printing / finished / error popups caused by other devices on the network
+        if (ownOnly && !isOwnJob)
+            return;
+
         if (
             (curr.key === 'error' || curr.key === 'warning') &&
             (curr.key !== prev.key || curr.supportCode !== prev.supportCode || curr.errId !== prev.errId)

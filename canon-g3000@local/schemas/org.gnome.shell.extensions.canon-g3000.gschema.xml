@@ -21,6 +21,11 @@
       <summary>Enable desktop notifications</summary>
       <description>Send GNOME notifications when printing starts, finishes, or encounters an error.</description>
     </key>
+    <key name="notify-own-jobs-only" type="b">
+      <default>true</default>
+      <summary>Only notify for my print jobs</summary>
+      <description>Suppress printing, finished, and error notifications when someone else on the network is printing.</description>
+    </key>
     <key name="show-panel-label" type="b">
       <default>false</default>
       <summary>Show status text in top panel</summary>
