@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.canon-g3000" path="/org/gnome/shell/extensions/canon-g3000/">
+    <key name="printer-host" type="s">
+      <default>'192.168.16.151'</default>
+      <summary>Printer IP or hostname</summary>
+      <description>Network address of the Canon PIXMA G3000 Remote UI.</description>
+    </key>
+    <key name="cups-queue" type="s">
+      <default>'G3000'</default>
+      <summary>CUPS queue name</summary>
+      <description>Name of the CUPS printer queue used for job monitoring and maintenance commands.</description>
+    </key>
+    <key name="poll-interval" type="i">
+      <default>3</default>
+      <summary>Idle poll interval (seconds)</summary>
+      <description>How often to poll the printer while idle. Automatically speeds up while printing or busy.</description>
+    </key>
+    <key name="notifications-enabled" type="b">
+      <default>true</default>
+      <summary>Enable desktop notifications</summary>
+      <description>Send GNOME notifications when printing starts, finishes, or encounters an error.</description>
+    </key>
+    <key name="show-panel-label" type="b">
+      <default>false</default>
+      <summary>Show status text in top panel</summary>
+      <description>Display a short state label next to the printer icon in the top bar.</description>
+    </key>
+  </schema>
+</schemalist>

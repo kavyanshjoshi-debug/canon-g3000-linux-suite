@@ -1,0 +1,15 @@
+# Python bytecode / cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Compiled GSettings schema (rebuilt by install-extension.sh)
+canon-g3000@local/schemas/gschemas.compiled
+
+# Editor / OS files
+.DS_Store
+*.swp
+*.swo
+*~
+.vscode/
+.idea/

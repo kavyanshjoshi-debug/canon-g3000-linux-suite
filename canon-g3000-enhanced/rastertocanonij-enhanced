@@ -1,0 +1,686 @@
+#!/usr/bin/python3
+"""Enhanced CUPS raster wrapper filter for Canon PIXMA G3000.
+
+Sits cleanly in front of Canon's official `rastertocanonij` filter and adds:
+  - Quality / Preset profiles (Normal, DraftInkSaver, PhotoHigh, CrispText)
+  - Ink-Saver mode (Off, Light 15%, Medium 28%, Heavy 40%)
+  - Brightness, Contrast, Saturation, Gamma
+  - Color Balance (Neutral, Warm, Cool, Vivid, + fine R/G/B shifts)
+  - Enhanced Grayscale (Off, Luminance, HighContrastBW, InkSaverGray)
+  - Pre-raster Sharpening (Off, Light, Medium)
+  - Safe Borderless toggle (maps to .bl page sizes & guards media type)
+
+Pure Python stdlib only — fast C-level bytes.translate() LUTs for tone,
+ink-saver, gamma, and color balance.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import BinaryIO
+
+DUPLEX_SPOOL_DIR = Path(os.environ.get("CANON_DUPLEX_SPOOL", "/var/tmp/canon-g3000-duplex"))
+
+RASTER_SYNC_BE = {b"RaS2", b"RaS3"}
+RASTER_SYNC_LE = {b"2SaR", b"3SaR"}
+HEADER_SIZE = 1796
+
+# Byte offsets inside cups_page_header2_t
+OFF_WIDTH = 372
+OFF_HEIGHT = 376
+OFF_BITS_PER_COLOR = 384
+OFF_BITS_PER_PIXEL = 388
+OFF_BYTES_PER_LINE = 392
+OFF_COLOR_ORDER = 396
+OFF_COLOR_SPACE = 400
+
+BORDERLESS_SIZES = {"Letter", "A4", "4x6", "5x7", "8x10"}
+BORDERLESS_UNSUPPORTED_MEDIA = {"plain", "envelope", "highres"}
+
+INK_SAVER_FACTORS = {
+    "Off": 0.0,
+    "Light": 0.15,
+    "Medium": 0.28,
+    "Heavy": 0.40,
+}
+
+COLOR_PRESETS = {
+    "Neutral": (0, 0, 0),
+    "Warm": (10, 2, -10),
+    "Cool": (-10, 0, 12),
+    "Vivid": (4, 4, 4),
+}
+
+
+def find_canon_filter() -> str:
+    env_override = os.environ.get("CANON_RASTER_FILTER")
+    if env_override:
+        return env_override
+    for candidate in (
+        "/usr/lib64/cups/filter/rastertocanonij",
+        "/usr/lib/cups/filter/rastertocanonij",
+    ):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    raise FileNotFoundError("Could not find Canon rastertocanonij filter")
+
+
+def parse_options(opt_str: str) -> dict[str, str]:
+    opts: dict[str, str] = {}
+    for token in opt_str.split():
+        if "=" in token:
+            key, value = token.split("=", 1)
+            opts[key.strip()] = value.strip()
+        elif token.startswith("no"):
+            opts[token[2:].strip()] = "False"
+        else:
+            opts[token.strip()] = "True"
+    return opts
+
+
+def format_options(opts: dict[str, str]) -> str:
+    parts = []
+    for k, v in opts.items():
+        if v == "True":
+            parts.append(k)
+        elif v == "False":
+            parts.append(f"no{k}")
+        else:
+            parts.append(f"{k}={v}")
+    return " ".join(parts)
+
+
+def get_int(opts: dict[str, str], key: str, default: int = 0) -> int:
+    raw = opts.get(key, str(default))
+    try:
+        return int(float(raw))
+    except ValueError:
+        return default
+
+
+def get_float(opts: dict[str, str], key: str, default: float = 1.0) -> float:
+    raw = opts.get(key, str(default))
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+def resolve_settings(opts: dict[str, str]) -> tuple[dict[str, float | int | str], dict[str, str]]:
+    """Apply preset defaults, explicit overrides, and safe borderless mapping."""
+    canon_opts = dict(opts)
+
+    preset = opts.get("G3000Preset", "Normal")
+    ink_saver = opts.get("G3000InkSaver", "Off")
+    brightness = get_int(opts, "G3000Brightness", 0)
+    contrast = get_int(opts, "G3000Contrast", 0)
+    saturation = get_float(opts, "G3000Saturation", 100.0) / 100.0
+    gamma = get_float(opts, "G3000Gamma", 1.0)
+    balance_name = opts.get("G3000ColorBalance", "Neutral")
+    gray_mode = opts.get("G3000GrayscaleMode", "Off")
+    sharpen = opts.get("G3000Sharpen", "Off")
+    borderless = opts.get("G3000Borderless", "False").lower() in ("true", "yes", "1", "on")
+
+    # Apply preset baselines only when individual setting is left at default
+    if preset == "DraftInkSaver":
+        if ink_saver == "Off":
+            ink_saver = "Medium"
+        if contrast == 0:
+            contrast = -5
+    elif preset == "PhotoHigh":
+        if contrast == 0:
+            contrast = 8
+        if "G3000Saturation" not in opts:
+            saturation = 1.15
+        if sharpen == "Off":
+            sharpen = "Light"
+    elif preset == "CrispText":
+        if contrast == 0:
+            contrast = 20
+        if sharpen == "Off":
+            sharpen = "Medium"
+        if gray_mode == "Off":
+            gray_mode = "HighContrastBW"
+
+    # Safe Borderless checkbox mapping
+    if borderless:
+        page_size = canon_opts.get("PageSize", canon_opts.get("media", ""))
+        base_size = page_size.removesuffix(".bl")
+        if base_size in BORDERLESS_SIZES and not page_size.endswith(".bl"):
+            canon_opts["PageSize"] = f"{base_size}.bl"
+            sys.stderr.write(f"INFO: Canon G3000 Enhanced: mapped PageSize {page_size} -> {base_size}.bl\n")
+        media_type = canon_opts.get("MediaType", "plain")
+        if media_type in BORDERLESS_UNSUPPORTED_MEDIA:
+            canon_opts["MediaType"] = "matte"
+            sys.stderr.write(
+                f"WARNING: Canon G3000 Enhanced: Borderless does not support MediaType={media_type}; "
+                "using MediaType=matte.\n"
+            )
+
+    # Strip custom wrapper options before forwarding to rastertocanonij
+    for key in list(canon_opts.keys()):
+        if key.startswith("G3000"):
+            canon_opts.pop(key, None)
+
+    shift_r, shift_g, shift_b = COLOR_PRESETS.get(balance_name, (0, 0, 0))
+    shift_r += get_int(opts, "G3000RedShift", 0)
+    shift_g += get_int(opts, "G3000GreenShift", 0)
+    shift_b += get_int(opts, "G3000BlueShift", 0)
+
+    ink_factor = INK_SAVER_FACTORS.get(ink_saver, 0.0)
+    if gray_mode == "InkSaverGray":
+        ink_factor = max(ink_factor, 0.25)
+
+    # If user picked a grayscale mode, also enable Canon's grayscale flag only if neutral
+    cfg: dict[str, float | int | str] = {
+        "ink_factor": ink_factor,
+        "brightness": brightness,
+        "contrast": contrast,
+        "saturation": saturation,
+        "gamma": max(0.2, min(3.0, gamma)),
+        "shift_r": shift_r,
+        "shift_g": shift_g,
+        "shift_b": shift_b,
+        "gray_mode": gray_mode,
+        "sharpen": sharpen,
+    }
+    return cfg, canon_opts
+
+
+def is_identity(cfg: dict[str, float | int | str]) -> bool:
+    return (
+        cfg["ink_factor"] == 0.0
+        and cfg["brightness"] == 0
+        and cfg["contrast"] == 0
+        and abs(float(cfg["saturation"]) - 1.0) < 1e-4
+        and abs(float(cfg["gamma"]) - 1.0) < 1e-4
+        and cfg["shift_r"] == 0
+        and cfg["shift_g"] == 0
+        and cfg["shift_b"] == 0
+        and cfg["gray_mode"] == "Off"
+        and cfg["sharpen"] == "Off"
+    )
+
+
+def build_channel_lut(
+    brightness: int,
+    contrast: int,
+    gamma: float,
+    shift: int,
+    ink_factor: float,
+    high_contrast_bw: bool = False,
+) -> bytes:
+    """Build a 256-byte LUT for one color channel."""
+    lut = bytearray(256)
+    c_val = max(-100, min(100, contrast))
+    c_factor = (259.0 * (c_val + 255.0)) / (255.0 * (259.0 - c_val))
+    inv_gamma = 1.0 / gamma
+
+    for i in range(256):
+        v = float(i)
+        # Brightness & per-channel color balance
+        v += brightness + shift
+        # Contrast around midpoint 128
+        v = c_factor * (v - 128.0) + 128.0
+        v = max(0.0, min(255.0, v))
+        # Gamma correction
+        if abs(inv_gamma - 1.0) > 1e-4:
+            v = 255.0 * math.pow(v / 255.0, inv_gamma)
+        # High-contrast text boost
+        if high_contrast_bw:
+            if v < 110.0:
+                v *= 0.65
+            elif v > 205.0:
+                v = 255.0
+        # Ink saver blends pixels linearly toward white (255)
+        if ink_factor > 0.0:
+            v = v + (255.0 - v) * ink_factor
+        lut[i] = max(0, min(255, int(round(v))))
+    return bytes(lut)
+
+
+def apply_luts_rgb(data: bytes, lut_r: bytes, lut_g: bytes, lut_b: bytes) -> bytearray:
+    """Fast per-channel LUT transform using C-level slice + translate."""
+    if lut_r == lut_g == lut_b:
+        return bytearray(data.translate(lut_r))
+    out = bytearray(data)
+    out[0::3] = bytes(out[0::3]).translate(lut_r)
+    out[1::3] = bytes(out[1::3]).translate(lut_g)
+    out[2::3] = bytes(out[2::3]).translate(lut_b)
+    return out
+
+
+def apply_grayscale_or_saturation(buf: bytearray, width: int, height: int, bpl: int, gray_mode: str, saturation: float) -> None:
+    """Apply luminance grayscale or saturation adjustment in-place for 8-bit chunky RGB."""
+    need_gray = gray_mode != "Off"
+    need_sat = not need_gray and abs(saturation - 1.0) > 1e-4
+    if not need_gray and not need_sat:
+        return
+
+    row_bytes = width * 3
+    sat = max(0.0, min(2.0, saturation))
+    for y in range(height):
+        start = y * bpl
+        end = start + row_bytes
+        if need_gray:
+            for idx in range(start, end, 3):
+                # ITU-R BT.601 luminance using integer math
+                y_val = (77 * buf[idx] + 150 * buf[idx + 1] + 29 * buf[idx + 2] + 128) >> 8
+                if gray_mode == "HighContrastBW":
+                    if y_val < 115:
+                        y_val = (y_val * 2) // 3
+                    elif y_val > 210:
+                        y_val = 255
+                buf[idx] = y_val
+                buf[idx + 1] = y_val
+                buf[idx + 2] = y_val
+        else:
+            for idx in range(start, end, 3):
+                r = buf[idx]
+                g = buf[idx + 1]
+                b = buf[idx + 2]
+                luma = 0.299 * r + 0.587 * g + 0.114 * b
+                nr = int(round(luma + (r - luma) * sat))
+                ng = int(round(luma + (g - luma) * sat))
+                nb = int(round(luma + (b - luma) * sat))
+                buf[idx] = 0 if nr < 0 else (255 if nr > 255 else nr)
+                buf[idx + 1] = 0 if ng < 0 else (255 if ng > 255 else ng)
+                buf[idx + 2] = 0 if nb < 0 else (255 if nb > 255 else nb)
+
+
+def apply_sharpen(buf: bytearray, width: int, height: int, bpl: int, level: str) -> bytearray:
+    """Lightweight 4-neighbor unsharp kernel for 8-bit chunky RGB."""
+    strength = 0.35 if level == "Light" else (0.7 if level == "Medium" else 0.0)
+    if strength <= 0.0 or width < 3 or height < 3:
+        return buf
+
+    src = bytes(buf)
+    out = bytearray(src)
+    row_end = (width - 1) * 3
+    for y in range(1, height - 1):
+        row_off = y * bpl
+        up_off = row_off - bpl
+        dn_off = row_off + bpl
+        for x3 in range(3, row_end, 3):
+            c = row_off + x3
+            for ch in range(3):
+                idx = c + ch
+                center = src[idx]
+                avg = (src[up_off + x3 + ch] + src[dn_off + x3 + ch] + src[idx - 3] + src[idx + 3]) * 0.25
+                val = int(round(center + (center - avg) * strength))
+                out[idx] = 0 if val < 0 else (255 if val > 255 else val)
+    return out
+
+
+def read_exact(stream: BinaryIO, n: int) -> bytes:
+    chunks = []
+    remaining = n
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def process_raster_stream(src: BinaryIO, dst: BinaryIO, cfg: dict[str, float | int | str]) -> None:
+    if is_identity(cfg):
+        while True:
+            chunk = src.read(65536)
+            if not chunk:
+                break
+            dst.write(chunk)
+        return
+
+    sync = read_exact(src, 4)
+    if not sync:
+        return
+    dst.write(sync)
+
+    if sync in RASTER_SYNC_BE:
+        endian = ">"
+    elif sync in RASTER_SYNC_LE:
+        endian = "<"
+    else:
+        # Unknown format: pass remaining bytes through untouched
+        while True:
+            chunk = src.read(65536)
+            if not chunk:
+                break
+            dst.write(chunk)
+        return
+
+    high_bw = cfg["gray_mode"] == "HighContrastBW"
+    lut_r = build_channel_lut(int(cfg["brightness"]), int(cfg["contrast"]), float(cfg["gamma"]), int(cfg["shift_r"]), float(cfg["ink_factor"]), high_bw and False)
+    lut_g = build_channel_lut(int(cfg["brightness"]), int(cfg["contrast"]), float(cfg["gamma"]), int(cfg["shift_g"]), float(cfg["ink_factor"]), high_bw and False)
+    lut_b = build_channel_lut(int(cfg["brightness"]), int(cfg["contrast"]), float(cfg["gamma"]), int(cfg["shift_b"]), float(cfg["ink_factor"]), high_bw and False)
+
+    page_num = 0
+    while True:
+        header = read_exact(src, HEADER_SIZE)
+        if not header:
+            break
+        dst.write(header)
+        if len(header) < HEADER_SIZE:
+            break
+
+        page_num += 1
+        width = struct.unpack_from(endian + "I", header, OFF_WIDTH)[0]
+        height = struct.unpack_from(endian + "I", header, OFF_HEIGHT)[0]
+        bits_per_color = struct.unpack_from(endian + "I", header, OFF_BITS_PER_COLOR)[0]
+        bits_per_pixel = struct.unpack_from(endian + "I", header, OFF_BITS_PER_PIXEL)[0]
+        bpl = struct.unpack_from(endian + "I", header, OFF_BYTES_PER_LINE)[0]
+        color_order = struct.unpack_from(endian + "I", header, OFF_COLOR_ORDER)[0]
+        color_space = struct.unpack_from(endian + "I", header, OFF_COLOR_SPACE)[0]
+
+        page_bytes = height * bpl
+        if page_bytes <= 0:
+            continue
+
+        is_rgb8_chunky = (
+            bits_per_color == 8
+            and bits_per_pixel == 24
+            and color_order == 0
+            and color_space == 1
+        )
+        if not is_rgb8_chunky:
+            remaining = page_bytes
+            while remaining > 0:
+                chunk = src.read(min(65536, remaining))
+                if not chunk:
+                    break
+                dst.write(chunk)
+                remaining -= len(chunk)
+            continue
+
+        # Stream large pages with pure LUTs in row chunks when sat/gray/sharpen are off
+        need_full_page = (
+            cfg["gray_mode"] != "Off"
+            or abs(float(cfg["saturation"]) - 1.0) > 1e-4
+            or cfg["sharpen"] != "Off"
+        )
+        if not need_full_page:
+            remaining = page_bytes
+            chunk_size = max(bpl, (256 * 1024 // max(1, bpl)) * bpl)
+            while remaining > 0:
+                raw = read_exact(src, min(chunk_size, remaining))
+                if not raw:
+                    break
+                dst.write(apply_luts_rgb(raw, lut_r, lut_g, lut_b))
+                remaining -= len(raw)
+        else:
+            raw = read_exact(src, page_bytes)
+            if not raw:
+                break
+            buf = apply_luts_rgb(raw, lut_r, lut_g, lut_b)
+            apply_grayscale_or_saturation(buf, width, height, bpl, str(cfg["gray_mode"]), float(cfg["saturation"]))
+            if cfg["sharpen"] != "Off":
+                buf = apply_sharpen(buf, width, height, bpl, str(cfg["sharpen"]))
+            dst.write(buf)
+
+        sys.stderr.write(f"DEBUG: Canon G3000 Enhanced processed page {page_num} ({width}x{height})\n")
+
+
+def rotate_rgb_180(data: bytes, width: int, height: int, bpl: int) -> bytes:
+    """Rotate an 8-bit chunky RGB page 180 degrees."""
+    row_bytes = width * 3
+    out = bytearray(len(data))
+    for y in range(height):
+        src_start = y * bpl
+        dst_start = (height - 1 - y) * bpl
+        row = data[src_start:src_start + row_bytes]
+        rev = bytearray(row_bytes)
+        rev[0::3] = row[-3::-3] if row_bytes >= 3 else b""
+        rev[1::3] = row[-2::-3] if row_bytes >= 3 else b""
+        rev[2::3] = row[-1::-3] if row_bytes >= 3 else b""
+        out[dst_start:dst_start + row_bytes] = rev
+    return bytes(out)
+
+
+def transform_page_data(
+    raw: bytes,
+    header: bytes,
+    endian: str,
+    cfg: dict[str, float | int | str],
+    lut_r: bytes,
+    lut_g: bytes,
+    lut_b: bytes,
+) -> bytes:
+    if is_identity(cfg):
+        return raw
+    width = struct.unpack_from(endian + "I", header, OFF_WIDTH)[0]
+    height = struct.unpack_from(endian + "I", header, OFF_HEIGHT)[0]
+    bits_per_color = struct.unpack_from(endian + "I", header, OFF_BITS_PER_COLOR)[0]
+    bits_per_pixel = struct.unpack_from(endian + "I", header, OFF_BITS_PER_PIXEL)[0]
+    bpl = struct.unpack_from(endian + "I", header, OFF_BYTES_PER_LINE)[0]
+    color_order = struct.unpack_from(endian + "I", header, OFF_COLOR_ORDER)[0]
+    color_space = struct.unpack_from(endian + "I", header, OFF_COLOR_SPACE)[0]
+    if not (bits_per_color == 8 and bits_per_pixel == 24 and color_order == 0 and color_space == 1):
+        return raw
+    buf = apply_luts_rgb(raw, lut_r, lut_g, lut_b)
+    apply_grayscale_or_saturation(buf, width, height, bpl, str(cfg["gray_mode"]), float(cfg["saturation"]))
+    if cfg["sharpen"] != "Off":
+        buf = apply_sharpen(buf, width, height, bpl, str(cfg["sharpen"]))
+    return bytes(buf)
+
+
+def build_luts(cfg: dict[str, float | int | str]) -> tuple[bytes, bytes, bytes]:
+    lut_r = build_channel_lut(int(cfg["brightness"]), int(cfg["contrast"]), float(cfg["gamma"]), int(cfg["shift_r"]), float(cfg["ink_factor"]))
+    lut_g = build_channel_lut(int(cfg["brightness"]), int(cfg["contrast"]), float(cfg["gamma"]), int(cfg["shift_g"]), float(cfg["ink_factor"]))
+    lut_b = build_channel_lut(int(cfg["brightness"]), int(cfg["contrast"]), float(cfg["gamma"]), int(cfg["shift_b"]), float(cfg["ink_factor"]))
+    return lut_r, lut_g, lut_b
+
+
+def run_manual_duplex(
+    src: BinaryIO,
+    argv: list[str],
+    cfg: dict[str, float | int | str],
+    canon_opts: dict[str, str],
+    duplex_mode: str,
+) -> int:
+    """Split a CUPS raster into Pass 1 (odd) and Pass 2 (even, reversed)."""
+    job_id, user, title, copies = argv[1:5]
+    raw_only = os.environ.get("CANON_ENHANCED_RAW_ONLY") == "1"
+
+    # Strip Duplex before forwarding to Canon's rastertocanonij (it only accepts None)
+    canon_opts["Duplex"] = "None"
+    forwarded_opts = format_options(canon_opts)
+
+    sync = read_exact(src, 4)
+    if not sync:
+        return 0
+    if sync in RASTER_SYNC_BE:
+        endian = ">"
+    elif sync in RASTER_SYNC_LE:
+        endian = "<"
+    else:
+        sys.stderr.write("WARNING: Canon G3000 Enhanced: non-raster input for manual duplex; passing through.\n")
+        return 1
+
+    lut_r, lut_g, lut_b = build_luts(cfg)
+    all_pages: list[tuple[bytes, bytes, int, int, int, int, int, int, int]] = []
+    tumble = duplex_mode == "DuplexTumble"
+    input_reversed = (
+        canon_opts.get("outputorder", "").lower() == "reverse"
+        or canon_opts.get("OutputOrder", "").lower() == "reverse"
+    )
+
+    while True:
+        header = read_exact(src, HEADER_SIZE)
+        if not header or len(header) < HEADER_SIZE:
+            break
+        height = struct.unpack_from(endian + "I", header, OFF_HEIGHT)[0]
+        bpl = struct.unpack_from(endian + "I", header, OFF_BYTES_PER_LINE)[0]
+        width = struct.unpack_from(endian + "I", header, OFF_WIDTH)[0]
+        bits_per_color = struct.unpack_from(endian + "I", header, OFF_BITS_PER_COLOR)[0]
+        bits_per_pixel = struct.unpack_from(endian + "I", header, OFF_BITS_PER_PIXEL)[0]
+        color_order = struct.unpack_from(endian + "I", header, OFF_COLOR_ORDER)[0]
+        color_space = struct.unpack_from(endian + "I", header, OFF_COLOR_SPACE)[0]
+        page_bytes = height * bpl
+        raw = read_exact(src, page_bytes) if page_bytes > 0 else b""
+        if len(raw) < page_bytes:
+            break
+
+        data = transform_page_data(raw, header, endian, cfg, lut_r, lut_g, lut_b)
+        all_pages.append((header, data, width, height, bpl, bits_per_color, bits_per_pixel, color_order, color_space))
+
+    # If pdftopdf reversed the job due to outputorder=reverse, restore logical 1..N order
+    # before splitting odd/even sheets so fronts and backs always pair correctly.
+    if input_reversed and len(all_pages) > 1:
+        all_pages.reverse()
+        sys.stderr.write("INFO: Canon G3000 Manual Duplex: normalized reversed outputorder input.\n")
+
+    odd_pages: list[tuple[bytes, bytes]] = []
+    even_pages: list[tuple[bytes, bytes]] = []
+    for page_idx, (header, data, width, height, bpl, bpc, bpp, order, cspace) in enumerate(all_pages, start=1):
+        if page_idx % 2 == 1:
+            odd_pages.append((header, data))
+        else:
+            if tumble and bpc == 8 and bpp == 24 and order == 0 and cspace == 1:
+                data = rotate_rgb_180(data, width, height, bpl)
+            even_pages.append((header, data))
+
+    even_pages.reverse()
+
+    if raw_only:
+        out_p1 = b"".join([sync] + [h + d for h, d in odd_pages])
+        sys.stdout.buffer.write(out_p1)
+        sys.stdout.buffer.flush()
+        if even_pages:
+            DUPLEX_SPOOL_DIR.mkdir(parents=True, exist_ok=True)
+            job_dir = DUPLEX_SPOOL_DIR / f"job-{job_id}"
+            job_dir.mkdir(parents=True, exist_ok=True)
+            out_p2 = b"".join([sync] + [h + d for h, d in even_pages])
+            (job_dir / "pass2.ras").write_bytes(out_p2)
+            meta = {
+                "job_id": job_id,
+                "title": title,
+                "queue": os.environ.get("PRINTER", "G3000"),
+                "binding": "short-edge" if tumble else "long-edge",
+                "front_pages": len(odd_pages),
+                "back_pages": len(even_pages),
+                "created_at": int(time.time()),
+                "file": str(job_dir / "pass2.ras"),
+                "raw": False,
+            }
+            (job_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        return 0
+
+    canon_filter = find_canon_filter()
+    cmd = [canon_filter, job_id, user, title, copies, forwarded_opts]
+
+    # Pre-render Pass 2 (even pages reversed) to spool file if >1 page
+    if even_pages:
+        try:
+            DUPLEX_SPOOL_DIR.mkdir(parents=True, exist_ok=True)
+            job_dir = DUPLEX_SPOOL_DIR / f"job-{job_id}"
+            job_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(job_dir, 0o755)
+            pass2_path = job_dir / "pass2.prn"
+            with open(pass2_path, "wb") as prn_out:
+                p2 = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=prn_out)
+                assert p2.stdin is not None
+                p2.stdin.write(sync)
+                for h, d in even_pages:
+                    p2.stdin.write(h)
+                    p2.stdin.write(d)
+                p2.stdin.close()
+                rc2 = p2.wait()
+            if rc2 == 0:
+                os.chmod(pass2_path, 0o644)
+                meta = {
+                    "job_id": job_id,
+                    "title": title,
+                    "queue": os.environ.get("PRINTER", "G3000"),
+                    "binding": "short-edge" if tumble else "long-edge",
+                    "front_pages": len(odd_pages),
+                    "back_pages": len(even_pages),
+                    "created_at": int(time.time()),
+                    "file": str(pass2_path),
+                    "raw": True,
+                }
+                meta_path = job_dir / "meta.json"
+                meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+                os.chmod(meta_path, 0o644)
+                sys.stderr.write(
+                    f"INFO: Canon G3000 Manual Duplex: Pass 2 ready ({len(even_pages)} back pages) at {pass2_path}\n"
+                )
+            else:
+                sys.stderr.write(f"ERROR: Canon G3000 Manual Duplex: Pass 2 render failed (rc={rc2}).\n")
+        except Exception as exc:
+            sys.stderr.write(f"ERROR: Canon G3000 Manual Duplex spool failed: {exc}\n")
+
+    # Print Pass 1 (odd pages) immediately to stdout -> backend
+    p1 = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    assert p1.stdin is not None
+    try:
+        p1.stdin.write(sync)
+        for h, d in odd_pages:
+            p1.stdin.write(h)
+            p1.stdin.write(d)
+        p1.stdin.close()
+    except BrokenPipeError:
+        pass
+    return p1.wait()
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) < 6:
+        sys.stderr.write("Usage: rastertocanonij-enhanced job-id user title copies options [file]\n")
+        return 1
+
+    job_id, user, title, copies, opt_str = argv[1:6]
+    input_path = argv[6] if len(argv) >= 7 else None
+
+    opts = parse_options(opt_str)
+    duplex_mode = opts.get("Duplex", "None")
+    cfg, canon_opts = resolve_settings(opts)
+
+    if duplex_mode in ("DuplexNoTumble", "DuplexTumble"):
+        src = open(input_path, "rb") if input_path else sys.stdin.buffer
+        try:
+            return run_manual_duplex(src, argv, cfg, canon_opts, duplex_mode)
+        finally:
+            if input_path:
+                src.close()
+
+    forwarded_opts = format_options(canon_opts)
+
+    if os.environ.get("CANON_ENHANCED_RAW_ONLY") == "1":
+        src = open(input_path, "rb") if input_path else sys.stdin.buffer
+        try:
+            process_raster_stream(src, sys.stdout.buffer, cfg)
+            sys.stdout.buffer.flush()
+        finally:
+            if input_path:
+                src.close()
+        return 0
+
+    canon_filter = find_canon_filter()
+    cmd = [canon_filter, job_id, user, title, copies, forwarded_opts]
+
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    assert proc.stdin is not None
+    src = open(input_path, "rb") if input_path else sys.stdin.buffer
+    try:
+        process_raster_stream(src, proc.stdin, cfg)
+        proc.stdin.close()
+    except BrokenPipeError:
+        pass
+    finally:
+        if input_path:
+            src.close()
+    return proc.wait()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

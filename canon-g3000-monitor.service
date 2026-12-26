@@ -1,0 +1,12 @@
+[Unit]
+Description=Canon PIXMA G3000 Live Status Notifier
+After=network-online.target graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 "%h/Projects/Canon printer/canon_status.py" --notify --interval 3
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,14 @@
+{
+  "uuid": "canon-g3000@local",
+  "name": "Canon G3000 Monitor",
+  "description": "Live status, error codes, Wi-Fi signal, CUPS queue control, maintenance tools, and notifications for Canon PIXMA G3000 printers in GNOME Adwaita style.",
+  "shell-version": [
+    "48",
+    "49",
+    "50",
+    "51"
+  ],
+  "settings-schema": "org.gnome.shell.extensions.canon-g3000",
+  "version": 1,
+  "url": "http://192.168.16.151/"
+}
