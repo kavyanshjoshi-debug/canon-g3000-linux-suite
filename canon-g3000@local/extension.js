@@ -891,26 +891,68 @@ class CanonIndicator extends PanelMenu.Button {
         }
     }
 
-    _fetchCupsProgressAsync(queue) {
+    _fetchIppPageCountAsync(queue) {
         return new Promise((resolve) => {
             try {
+                const testFile = '/usr/share/cups/ipptool/get-jobs.test';
+                if (!GLib.file_test(testFile, GLib.FileTest.EXISTS)) {
+                    resolve(null);
+                    return;
+                }
                 const proc = Gio.Subprocess.new(
-                    ['lpstat', '-p', queue],
+                    ['ipptool', '-tv', `ipp://localhost:631/printers/${encodeURIComponent(queue)}`, testFile],
                     Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE
                 );
                 proc.communicate_utf8_async(null, this._cancellable, (p, res) => {
                     try {
                         const [, stdout] = p.communicate_utf8_finish(res);
-                        const lines = (stdout || '').split('\n').map(l => l.trim()).filter(Boolean);
-                        const msg = lines.length >= 2 ? lines[1] : '';
-                        resolve(msg && msg !== 'Ready to print.' ? msg : '');
+                        const text = stdout || '';
+                        const idMatch = /job-id\s*\(integer\)\s*=\s*(\d+)/.exec(text);
+                        const impMatch = /job-impressions-completed\s*\(integer\)\s*=\s*(\d+)/.exec(text);
+                        const shtMatch = /job-media-sheets-completed\s*\(integer\)\s*=\s*(\d+)/.exec(text);
+                        const count = impMatch ? Number(impMatch[1]) : (shtMatch ? Number(shtMatch[1]) : 0);
+                        if (count > 0) {
+                            const jobPart = idMatch ? `Job #${idMatch[1]}  •  ` : '';
+                            resolve(`${jobPart}Page ${count} processed`);
+                        } else {
+                            resolve(null);
+                        }
                     } catch (_e) {
-                        resolve('');
+                        resolve(null);
                     }
                 });
             } catch (_e) {
-                resolve('');
+                resolve(null);
             }
+        });
+    }
+
+    _fetchCupsProgressAsync(queue) {
+        return new Promise((resolve) => {
+            this._fetchIppPageCountAsync(queue).then((ippText) => {
+                if (ippText) {
+                    resolve(ippText);
+                    return;
+                }
+                try {
+                    const proc = Gio.Subprocess.new(
+                        ['lpstat', '-p', queue],
+                        Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE
+                    );
+                    proc.communicate_utf8_async(null, this._cancellable, (p, res) => {
+                        try {
+                            const [, stdout] = p.communicate_utf8_finish(res);
+                            const lines = (stdout || '').split('\n').map(l => l.trim()).filter(Boolean);
+                            const msg = lines.length >= 2 ? lines[1] : '';
+                            resolve(msg && msg !== 'Ready to print.' ? msg : '');
+                        } catch (_e) {
+                            resolve('');
+                        }
+                    });
+                } catch (_e) {
+                    resolve('');
+                }
+            });
         });
     }
 

@@ -432,13 +432,12 @@ def process_raster_stream(src: BinaryIO, dst: BinaryIO, cfg: dict[str, float | i
                 remaining -= len(chunk)
             continue
 
-        # Stream large pages with pure LUTs in row chunks when sat/gray/sharpen are off
-        need_full_page = (
-            cfg["gray_mode"] != "Off"
-            or abs(float(cfg["saturation"]) - 1.0) > 1e-4
-            or cfg["sharpen"] != "Off"
-        )
-        if not need_full_page:
+        # Stream pages in low-latency bands so the printer never waits for a full 100 MB page.
+        band_rows = 256
+        need_sharpen = cfg["sharpen"] != "Off"
+        need_gs_sat = cfg["gray_mode"] != "Off" or abs(float(cfg["saturation"]) - 1.0) > 1e-4
+
+        if not need_sharpen and not need_gs_sat:
             remaining = page_bytes
             chunk_size = max(bpl, (256 * 1024 // max(1, bpl)) * bpl)
             while remaining > 0:
@@ -447,15 +446,43 @@ def process_raster_stream(src: BinaryIO, dst: BinaryIO, cfg: dict[str, float | i
                     break
                 dst.write(apply_luts_rgb(raw, lut_r, lut_g, lut_b))
                 remaining -= len(raw)
+        elif not need_sharpen:
+            rows_left = height
+            while rows_left > 0:
+                n_rows = min(band_rows, rows_left)
+                raw = read_exact(src, n_rows * bpl)
+                if not raw:
+                    break
+                buf = apply_luts_rgb(raw, lut_r, lut_g, lut_b)
+                apply_grayscale_or_saturation(buf, width, n_rows, bpl, str(cfg["gray_mode"]), float(cfg["saturation"]))
+                dst.write(buf)
+                dst.flush()
+                rows_left -= n_rows
         else:
-            raw = read_exact(src, page_bytes)
-            if not raw:
-                break
-            buf = apply_luts_rgb(raw, lut_r, lut_g, lut_b)
-            apply_grayscale_or_saturation(buf, width, height, bpl, str(cfg["gray_mode"]), float(cfg["saturation"]))
-            if cfg["sharpen"] != "Off":
-                buf = apply_sharpen(buf, width, height, bpl, str(cfg["sharpen"]))
-            dst.write(buf)
+            # 2-row overlap halo avoids sharpening seams between bands
+            halo = 2
+            prev_halo = b""
+            rows_left = height
+            while rows_left > 0:
+                n_rows = min(band_rows, rows_left)
+                raw = read_exact(src, n_rows * bpl)
+                if not raw:
+                    break
+                buf = apply_luts_rgb(raw, lut_r, lut_g, lut_b)
+                if need_gs_sat:
+                    apply_grayscale_or_saturation(buf, width, n_rows, bpl, str(cfg["gray_mode"]), float(cfg["saturation"]))
+                top_pad = len(prev_halo) // bpl
+                combined = bytearray(prev_halo)
+                combined.extend(buf)
+                total_rows = top_pad + n_rows
+                sharpened = apply_sharpen(combined, width, total_rows, bpl, str(cfg["sharpen"]))
+                out_start = top_pad * bpl
+                out_end = out_start + n_rows * bpl
+                dst.write(sharpened[out_start:out_end])
+                dst.flush()
+                keep_bytes = min(halo * bpl, len(buf))
+                prev_halo = bytes(buf[-keep_bytes:]) if keep_bytes > 0 else b""
+                rows_left -= n_rows
 
         sys.stderr.write(f"INFO: Processing page {page_num}...\n")
         sys.stderr.write(f"PAGE: {page_num} 1\n")
