@@ -363,13 +363,7 @@ def read_exact(stream: BinaryIO, n: int) -> bytes:
 
 
 def process_raster_stream(src: BinaryIO, dst: BinaryIO, cfg: dict[str, float | int | str]) -> None:
-    if is_identity(cfg):
-        while True:
-            chunk = src.read(65536)
-            if not chunk:
-                break
-            dst.write(chunk)
-        return
+    identity = is_identity(cfg)
 
     sync = read_exact(src, 4)
     if not sync:
@@ -389,10 +383,11 @@ def process_raster_stream(src: BinaryIO, dst: BinaryIO, cfg: dict[str, float | i
             dst.write(chunk)
         return
 
-    high_bw = cfg["gray_mode"] == "HighContrastBW"
-    lut_r = build_channel_lut(int(cfg["brightness"]), int(cfg["contrast"]), float(cfg["gamma"]), int(cfg["shift_r"]), float(cfg["ink_factor"]), high_bw and False)
-    lut_g = build_channel_lut(int(cfg["brightness"]), int(cfg["contrast"]), float(cfg["gamma"]), int(cfg["shift_g"]), float(cfg["ink_factor"]), high_bw and False)
-    lut_b = build_channel_lut(int(cfg["brightness"]), int(cfg["contrast"]), float(cfg["gamma"]), int(cfg["shift_b"]), float(cfg["ink_factor"]), high_bw and False)
+    if not identity:
+        high_bw = cfg["gray_mode"] == "HighContrastBW"
+        lut_r = build_channel_lut(int(cfg["brightness"]), int(cfg["contrast"]), float(cfg["gamma"]), int(cfg["shift_r"]), float(cfg["ink_factor"]), high_bw and False)
+        lut_g = build_channel_lut(int(cfg["brightness"]), int(cfg["contrast"]), float(cfg["gamma"]), int(cfg["shift_g"]), float(cfg["ink_factor"]), high_bw and False)
+        lut_b = build_channel_lut(int(cfg["brightness"]), int(cfg["contrast"]), float(cfg["gamma"]), int(cfg["shift_b"]), float(cfg["ink_factor"]), high_bw and False)
 
     page_num = 0
     while True:
@@ -422,14 +417,19 @@ def process_raster_stream(src: BinaryIO, dst: BinaryIO, cfg: dict[str, float | i
             and color_order == 0
             and color_space == 1
         )
-        if not is_rgb8_chunky:
+        if identity or not is_rgb8_chunky:
+            # Zero-overhead raw passthrough while still tracking exact page count for CUPS/IPP
             remaining = page_bytes
             while remaining > 0:
-                chunk = src.read(min(65536, remaining))
+                chunk = src.read(min(262144, remaining))
                 if not chunk:
                     break
                 dst.write(chunk)
                 remaining -= len(chunk)
+            dst.flush()
+            sys.stderr.write(f"INFO: Processing page {page_num}...\n")
+            sys.stderr.write(f"PAGE: {page_num} 1\n")
+            sys.stderr.flush()
             continue
 
         # Stream pages in low-latency bands so the printer never waits for a full 100 MB page.
